@@ -17,6 +17,7 @@ namespace gamethread
 		Tick_t                     g_original = nullptr;
 		std::atomic<bool>          g_pending{ false };   // skips the lock on frames without tasks
 		std::atomic<FrameCallback> g_frame{ nullptr };
+		std::atomic<FrameCallback> g_late{ nullptr };
 		std::mutex                 g_lock;
 		std::deque<Task>           g_tasks;
 
@@ -36,6 +37,9 @@ namespace gamethread
 				}
 			}
 			g_original(a_engine, a_delta, a_idle);
+			if (auto cb = g_late.load(std::memory_order_acquire)) {
+				cb();
+			}
 		}
 	}
 
@@ -66,5 +70,10 @@ namespace gamethread
 	void SetFrameCallback(FrameCallback a_callback)
 	{
 		g_frame.store(a_callback, std::memory_order_release);
+	}
+
+	void SetLateCallback(FrameCallback a_callback)
+	{
+		g_late.store(a_callback, std::memory_order_release);
 	}
 }

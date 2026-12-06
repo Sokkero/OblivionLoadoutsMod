@@ -7,6 +7,7 @@
 #include "TesThread.h"
 #include "ui/InventoryMenu.h"
 #include "ui/LoadoutBar.h"
+#include "ui/LoadoutMarks.h"
 #include "ui/WindowInput.h"
 
 namespace
@@ -41,6 +42,7 @@ namespace
 	{
 		inventorymenu::Tick();
 		loadoutbar::Tick();
+		loadoutmarks::Tick();
 	}
 
 	void OnMessage(OBSE::MessagingInterface::Message* a_msg)
@@ -70,6 +72,7 @@ OBSE_PLUGIN_LOAD(const OBSE::LoadInterface* a_obse)
 	logger::init();
 	logger::info("Gear Loadouts {} loaded (game {}, OBSE64 {})", GL_VERSION, a_obse->RuntimeVersion().string(), OBSE::GetOBSEVersion().string());
 	gamethread::SetFrameCallback(&OnFrame);
+	gamethread::SetLateCallback(&loadoutmarks::LateTick);
 	if (auto* messaging = OBSE::GetMessagingInterface(); !messaging || !messaging->RegisterListener(&OnMessage)) {
 		logger::error("OBSE messaging unavailable - nothing will be installed");
 	}

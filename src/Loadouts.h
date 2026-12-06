@@ -35,4 +35,11 @@ namespace loadouts
 
 	// TES thread. False (with the reason) when the switch cannot happen now; otherwise it is queued.
 	bool Request(int a_to, std::string& a_why);
+
+	// Which forms belong to a loadout, for the inventory marks: every form saved in a loadout that is not active, plus
+	// everything worn while a loadout is active (that is what the active loadout saves on the next switch).
+	bool          InAnyLoadout(std::uint32_t a_formID);   // any thread
+	std::uint32_t MarksVersion();                        // any thread; changes whenever the set changes
+	std::size_t   MarksCount();                          // any thread; for logs
+	void          RefreshMarks();                        // TES thread; also run by Sync and every switch
 }

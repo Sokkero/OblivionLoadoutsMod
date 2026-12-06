@@ -16,4 +16,5 @@ namespace gamethread
 	bool Installed();
 	void Post(Task a_task);                            // runs next frame
 	void SetFrameCallback(FrameCallback a_callback);   // runs every frame, before the tasks
+	void SetLateCallback(FrameCallback a_callback);    // runs every frame after UEngine::Tick, before Slate ticks and paints
 }

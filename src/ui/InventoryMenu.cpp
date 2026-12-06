@@ -5,6 +5,7 @@
 
 #include "Reflect.h"
 #include "ui/LoadoutBar.h"
+#include "ui/LoadoutMarks.h"
 #include "ui/UiCall.h"
 #include "ui/UiWidgets.h"
 
@@ -63,6 +64,7 @@ namespace inventorymenu
 		if (shown != was) {
 			g_open = reflect::Hold(shown);
 			loadoutbar::OnInventory(shown);
+			loadoutmarks::OnInventory(shown);
 		}
 	}
 }

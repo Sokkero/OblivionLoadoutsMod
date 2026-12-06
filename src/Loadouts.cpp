@@ -16,6 +16,7 @@
 #include <cctype>
 #include <fstream>
 #include <optional>
+#include <unordered_set>
 
 namespace loadouts
 {
@@ -43,6 +44,9 @@ namespace loadouts
 		std::mutex                 g_namesLock;
 		Names                      g_names;
 		std::atomic<std::uint32_t> g_namesVersion{ 0 };
+		std::mutex                        g_marksLock;
+		std::unordered_set<std::uint32_t> g_marks;   // forms in any loadout (see InAnyLoadout)
+		std::atomic<std::uint32_t>        g_marksVersion{ 0 };
 
 		Names DefaultNames()
 		{
@@ -751,6 +755,7 @@ namespace loadouts
 			g_uiActive = a_to;
 			WriteToken(player, a_to);
 			SaveCharacter();
+			RefreshMarks();
 			push::Rebuild();
 			logger::info("{}: {} kept, {} taken off, {} equipped, {} missing{}", tag, worn.size() - takeOff.size(), takeOff.size(),
 				wanted.size() - missing, missing, steps);
@@ -874,7 +879,50 @@ namespace loadouts
 	{
 		if (!a_key.empty()) {
 			Use(a_key);
+			RefreshMarks();
 			CheckWorn("inventory opened", nullptr);   // logs only a slot clash
+		}
+	}
+
+	bool InAnyLoadout(std::uint32_t a_formID)
+	{
+		std::scoped_lock l(g_marksLock);
+		return g_marks.contains(a_formID);
+	}
+
+	std::uint32_t MarksVersion()
+	{
+		return g_marksVersion.load();
+	}
+
+	std::size_t MarksCount()
+	{
+		std::scoped_lock l(g_marksLock);
+		return g_marks.size();
+	}
+
+	void RefreshMarks()
+	{
+		std::unordered_set<std::uint32_t> marks;
+		if (!g_key.empty()) {
+			for (int i = 0; i < kCount; ++i) {
+				if (i != g_active) {
+					for (const auto& s : g_loadouts[i]) {
+						marks.insert(s.formID);
+					}
+				}
+			}
+			// the active loadout's saved list is what was put on at the switch; what is worn now replaces it on the next one
+			if (auto* player = RE::PlayerCharacter::GetSingleton(); player && g_active != kNone) {
+				for (const auto& w : WornEntries(player)) {
+					marks.insert(w.item->object->GetFormID());
+				}
+			}
+		}
+		std::scoped_lock l(g_marksLock);
+		if (marks != g_marks) {
+			g_marks = std::move(marks);
+			++g_marksVersion;
 		}
 	}
 

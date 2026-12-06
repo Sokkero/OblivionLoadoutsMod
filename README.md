@@ -10,6 +10,7 @@ A loadout only remembers what you were wearing, so the same item can be part of 
 - A row of buttons in the inventory menu
   - Left click switches to that loadout
   - Right click opens a popup to rename it (max. 15 characters, `Enter` saves, `Esc` cancels)
+- A small brown dot left of the item icon marks every inventory item that is part of a loadout
 - Hotkeys: `Ctrl + Numpad 0` - `Ctrl + Numpad 4`
 - Every equipped item is part of a loadout: armour, shields, clothing, rings, amulets, weapons, ammo and torches
 - Pieces that are in both loadouts stay on, pieces that are no longer in your inventory are skipped
