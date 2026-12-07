@@ -1,8 +1,7 @@
 #pragma once
 
-// Detects the inventory menu by polling (no ProcessEvent hook, so no clash with Menus Revamped, which swaps the vtable
-// of the same class). Hands every inventory widget to loadoutbar::Prepare and reports open / close to
-// loadoutbar::OnInventory. Game thread only.
+// Detects the inventory menu, and the barter / container menu's player side, by polling. Hands every inventory widget
+// to loadoutbar::Prepare and reports open / close to loadoutbar::OnInventory and loadoutmarks::OnMenu. Game thread only.
 
 namespace inventorymenu
 {

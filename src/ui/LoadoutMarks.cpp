@@ -112,10 +112,14 @@ namespace loadoutmarks
 			bool            marked = false;            // the dot is shown
 		};
 
-		reflect::Handle  g_inventory, g_list;
-		std::vector<Row> g_rows;
-		double           g_shift = 0.0;   // the dots' render translation (x), canvas units
-		bool             g_shiftKnown = false;
+		reflect::Handle  g_owner, g_list;   // owner: the inventory, or the barter / container menu's player side
+		Menu             g_menu = Menu::kInventory;
+		std::vector<Row> g_rows;            // the rows of g_list made so far
+		double           g_shifts[2]{};     // per menu: the dots' render translation (x), canvas units (the rows differ in width)
+		bool             g_shiftsKnown[2]{};
+
+		double& ShiftX() { return g_shifts[static_cast<int>(g_menu)]; }
+		bool&   ShiftKnown() { return g_shiftsKnown[static_cast<int>(g_menu)]; }
 		ULONGLONG        g_nextRefresh = 0, g_nextMeasure = 0, g_censusAt = 0;
 		std::uint32_t    g_logged = 0;    // problems already logged, one bit each
 
@@ -303,30 +307,48 @@ namespace loadoutmarks
 		// in the same pass: only a dot set right then is never on the wrong row for a frame (a switch reorders the
 		// rows). So the rows' ProcessEvent is watched, through a vtable ENTRY swap of the row's native class, slot
 		// 0x4D: no code is patched, and it chains with Menus Revamped's identical swap in either order (each side
-		// keeps the pointer it found and calls it).
+		// keeps the pointer it found and calls it). Blueprint row classes share their native parent's vtable: one
+		// swap per vtable, the original kept per vtable; each row class adds its own OnListItemObjectSet.
 		// ---------------------------------------------------------------------------------------------------------
 
 		constexpr std::size_t kProcessEventSlot = 0x4D;
+		constexpr int         kMaxWatched = 8;
 		using ProcessEvent_t = void (*)(UE::UObject*, UE::UFunction*, void*);
 
-		ProcessEvent_t g_processEvent = nullptr;   // what was in the slot
-		UE::UClass*    g_rowClass = nullptr;
-		UE::UFunction* g_itemSet = nullptr;        // the row class's OnListItemObjectSet
-		std::int32_t   g_itemParam = -1;           // its ListItemObject parameter
-		int            g_bound = 0;                // rows given their item through the hook (trace)
-
-		void OnItemSet(UE::UObject* a_entry, void* a_params)
+		struct Swapped
 		{
-			if (!Live(g_inventory) || g_itemParam < 0 || !a_params) {
+			void**         vtable;
+			ProcessEvent_t original;   // what was in its slot
+		};
+		struct Watched
+		{
+			UE::UFunction* itemSet;   // a row class's OnListItemObjectSet
+			std::int32_t   param;     // its ListItemObject parameter
+		};
+
+		// fixed arrays, published by their counts: ProcessEvent may run on other threads while one is added
+		Swapped                  g_swapped[kMaxWatched]{};
+		std::atomic<int>         g_swappedCount{ 0 };
+		Watched                  g_watched[kMaxWatched]{};
+		std::atomic<int>         g_watchedCount{ 0 };
+		std::vector<UE::UClass*> g_tried;               // row classes looked at (game thread)
+		bool                     g_watchFailed = false;  // some row class could not be watched
+
+		// the rows' items are followed as they are set: no need to hide the dots while the list refreshes
+		bool Watching() { return !g_watchFailed && g_swappedCount.load(std::memory_order_acquire) > 0; }
+
+		void OnItemSet(UE::UObject* a_entry, void* a_params, std::int32_t a_param)
+		{
+			if (!Live(g_owner) || !a_params) {
 				return;
 			}
 			const auto row = std::ranges::find_if(g_rows, [a_entry](const Row& r) { return r.entry.ptr == a_entry; });
 			auto*      mark = row != g_rows.end() ? Live(row->mark) : nullptr;
 			if (!mark) {
-				return;   // not an inventory row of ours (the container and barter menus use the same class)
+				return;   // not a row of the list shown now (the merchant's side, a closed menu)
 			}
 			UE::UObject* item = nullptr;
-			std::memcpy(&item, static_cast<std::uint8_t*>(a_params) + g_itemParam, sizeof(item));
+			std::memcpy(&item, static_cast<std::uint8_t*>(a_params) + a_param, sizeof(item));
 			item = item && reflect::Usable(item) ? item : nullptr;
 			row->key = { item, item ? item->internalIndex : -1, item ? IndexOf(item) : -1 };
 			const auto form = row->key.index >= 0 ? FormAt(row->key) : std::nullopt;
@@ -335,65 +357,85 @@ namespace loadoutmarks
 				SetVisibility(mark, want ? kHitTestInvisible : kCollapsed);
 				row->marked = want;
 			}
-			++g_bound;
 		}
 
 		void RowProcessEvent(UE::UObject* a_obj, UE::UFunction* a_fn, void* a_params)
 		{
-			g_processEvent(a_obj, a_fn, a_params);   // the body first: the row shows its new item, then its dot follows
-			if (a_fn && a_fn == g_itemSet && a_obj && a_obj->GetClass() == g_rowClass) {
-				OnItemSet(a_obj, a_params);
+			// only reached through a swapped slot: the object's vtable is one of them
+			void* const* vt = *reinterpret_cast<void* const* const*>(a_obj);
+			const int    swapped = g_swappedCount.load(std::memory_order_acquire);
+			auto         original = g_swapped[0].original;
+			for (int i = 0; i < swapped; ++i) {
+				if (g_swapped[i].vtable == vt) {
+					original = g_swapped[i].original;
+					break;
+				}
+			}
+			original(a_obj, a_fn, a_params);   // the body first: the row shows its new item, then its dot follows
+			if (!a_fn) {
+				return;
+			}
+			const int watched = g_watchedCount.load(std::memory_order_acquire);
+			for (int i = 0; i < watched; ++i) {
+				if (g_watched[i].itemSet == a_fn) {
+					OnItemSet(a_obj, a_params, g_watched[i].param);
+					return;
+				}
 			}
 		}
 
-		// once, with the first row: false when the row class cannot be watched (the dots are then hidden during refreshes)
-		bool WatchRows(UE::UObject* a_entry)
+		// once per row class: when it cannot be watched, the dots are hidden for a frame while the list refreshes
+		void WatchRows(UE::UObject* a_entry)
 		{
-			static int state = 0;   // 0 not tried, 1 watching, -1 failed
-			if (state != 0) {
-				return state > 0;
-			}
-			state = -1;
 			auto* cls = a_entry->GetClass();
-			auto* fn = a_entry->FindFunction(UE::FName(L"OnListItemObjectSet", UE::EFindName::Find));
+			if (!cls || std::ranges::find(g_tried, cls) != g_tried.end()) {
+				return;
+			}
+			g_tried.push_back(cls);
+			auto fail = [&](const std::string& a_why) {
+				g_watchFailed = true;
+				logger::warn("marks: {} rows cannot be watched ({}) - dots are hidden for a frame when the list is rebuilt", ui::Name(cls), a_why);
+			};
+			auto*      fn = a_entry->FindFunction(UE::FName(L"OnListItemObjectSet", UE::EFindName::Find));
 			const auto param = fn ? reflect::Offset(reinterpret_cast<UE::UStruct*>(fn), "ListItemObject") : -1;
-			auto*      cdo = cls ? cls->GetDefaultObject(false) : nullptr;
+			auto*      cdo = cls->GetDefaultObject(false);
 			void**     vt = cdo ? *reinterpret_cast<void***>(cdo) : nullptr;
-			if (!fn || param < 0 || reflect::Size(reinterpret_cast<UE::UStruct*>(fn), "ListItemObject") != sizeof(void*) || !vt || !vt[kProcessEventSlot]) {
-				logger::warn("marks: rows cannot be watched (OnListItemObjectSet {}) - dots are hidden for a frame when the list is rebuilt", fn ? "found" : "missing");
-				return false;
+			if (!fn || param < 0 || reflect::Size(reinterpret_cast<UE::UStruct*>(fn), "ListItemObject") != sizeof(void*)) {
+				return fail(fn ? "OnListItemObjectSet has no ListItemObject" : "no OnListItemObjectSet");
 			}
-			g_rowClass = cls;
-			g_itemSet = fn;
-			g_itemParam = param;
-			void** slot = &vt[kProcessEventSlot];
-			DWORD  old = 0;
-			if (!VirtualProtect(slot, sizeof(void*), PAGE_READWRITE, &old)) {
-				logger::warn("marks: rows cannot be watched (VirtualProtect {}) - dots are hidden for a frame when the list is rebuilt", GetLastError());
-				return false;
+			if (!vt || !vt[kProcessEventSlot]) {
+				return fail("no vtable");
 			}
-			g_processEvent = reinterpret_cast<ProcessEvent_t>(*slot);   // known before the slot points at us
-			std::atomic_thread_fence(std::memory_order_release);
-			*slot = reinterpret_cast<void*>(&RowProcessEvent);
-			DWORD ignored = 0;
-			VirtualProtect(slot, sizeof(void*), old, &ignored);
-			logger::info("marks: watching {} rows (vtable {:p}, previous ProcessEvent {:p})", ui::Name(cls), static_cast<void*>(vt), reinterpret_cast<void*>(g_processEvent));
-			state = 1;
-			return true;
+			const int watched = g_watchedCount.load();
+			const int swapped = g_swappedCount.load();
+			if (watched >= kMaxWatched) {
+				return fail("too many row classes");
+			}
+			const bool known = std::any_of(g_swapped, g_swapped + swapped, [vt](const Swapped& s) { return s.vtable == vt; });
+			if (!known) {
+				if (swapped >= kMaxWatched) {
+					return fail("too many vtables");
+				}
+				void** slot = &vt[kProcessEventSlot];
+				DWORD  old = 0;
+				if (!VirtualProtect(slot, sizeof(void*), PAGE_READWRITE, &old)) {
+					return fail(std::format("VirtualProtect {}", GetLastError()));
+				}
+				g_swapped[swapped] = { vt, reinterpret_cast<ProcessEvent_t>(*slot) };   // known before the slot points at us
+				g_swappedCount.store(swapped + 1, std::memory_order_release);
+				*slot = reinterpret_cast<void*>(&RowProcessEvent);
+				DWORD ignored = 0;
+				VirtualProtect(slot, sizeof(void*), old, &ignored);
+				logger::info("marks: watching rows through vtable {:p} (previous ProcessEvent {:p})", static_cast<void*>(vt), reinterpret_cast<void*>(g_swapped[swapped].original));
+			}
+			g_watched[watched] = { fn, param };
+			g_watchedCount.store(watched + 1, std::memory_order_release);
+			logger::info("marks: watching {} rows", ui::Name(cls));
 		}
-
-		// one frame of the switch trace
-		struct Trace
-		{
-			int rows = 0, made = 0, rebound = 0, noIndex = 0, unresolved = 0, wanted = 0, visible = 0, overridden = 0, changed = 0;
-		};
-		constexpr int kTraceFrames = 12;
-		std::uint32_t g_traceVersion = 0;
-		int           g_traceFrames = 0;
 
 		void Shift(UE::UObject* a_mark)
 		{
-			ui::CallFirst(a_mark, L"SetRenderTranslation", std::array{ g_shift, 0.0 });
+			ui::CallFirst(a_mark, L"SetRenderTranslation", std::array{ ShiftX(), 0.0 });
 		}
 
 		// the item icon (a WBP_OriginalMenu_InventoryIconEntry) among a panel's children, a few levels down
@@ -487,30 +529,30 @@ namespace loadoutmarks
 			return row;
 		}
 
-		// moves every dot just left of its row's item icon, measured on one shown dot (all rows share one layout)
-		void MeasureShift()
+		// moves every dot just left of its row's item icon, measured on one shown dot (all rows of a list share one layout)
+		void MeasureShift(const std::vector<Row*>& a_shown)
 		{
-			for (const auto& row : g_rows) {
-				auto* mark = row.marked ? Live(row.mark) : nullptr;
-				auto* anchor = mark ? Live(row.anchor) : nullptr;
+			for (const Row* row : a_shown) {
+				auto* mark = row->marked ? Live(row->mark) : nullptr;
+				auto* anchor = mark ? Live(row->anchor) : nullptr;
 				double mx = 0, my = 0, mw = 0, mh = 0, nx = 0, ny = 0, nw = 0, nh = 0;
-				if (!anchor || !ui::Measure(mark, mx, my, mw, mh) || !ui::Measure(anchor, nx, ny, nw, nh)) {
+				if (!anchor || !ui::Measure(mark, mx, my, mw, mh) || !ui::Measure(anchor, nx, ny, nw, nh) || mw <= 0) {
 					continue;
 				}
 				const double scale = mw / kDot;   // viewport units per canvas unit
-				const double shift = g_shift + (nx - kGap * scale - mw - mx) / scale;
-				if (!g_shiftKnown || std::abs(shift - g_shift) > 0.5) {
-					if (!g_shiftKnown) {
-						logger::info("marks: dot placed {:.1f} units from the row's end", shift);
+				const double shift = ShiftX() + (nx - kGap * scale - mw - mx) / scale;
+				if (!ShiftKnown() || std::abs(shift - ShiftX()) > 0.5) {
+					if (!ShiftKnown()) {
+						logger::info("marks: dot placed {:.1f} units from the row's end ({})", shift, g_menu == Menu::kTrade ? "barter / container" : "inventory");
 					}
-					g_shift = shift;
+					ShiftX() = shift;
 					for (const auto& r : g_rows) {
 						if (auto* m = Live(r.mark)) {
 							Shift(m);
 						}
 					}
 				}
-				g_shiftKnown = true;
+				ShiftKnown() = true;
 				return;
 			}
 		}
@@ -536,54 +578,47 @@ namespace loadoutmarks
 		}
 	}
 
-	void OnInventory(UE::UObject* a_inventory)
+	void OnMenu(UE::UObject* a_owner, Menu a_menu)
 	{
-		g_inventory = reflect::Hold(a_inventory);
+		if (reflect::Get(g_owner) != a_owner) {
+			g_rows.clear();   // another list's rows: found again (with their dots) if that list comes back
+		}
+		g_owner = reflect::Hold(a_owner);
+		g_menu = a_menu;
 		g_list = {};
 		g_nextRefresh = 0;
 		g_nextMeasure = 0;
-		g_censusAt = a_inventory ? GetTickCount64() + 1000 : 0;
+		g_censusAt = a_owner ? GetTickCount64() + 1000 : 0;
 	}
 
 	void LateTick()
 	{
-		auto* list = Live(g_inventory) && !g_processEvent ? Live(g_list) : nullptr;   // watching the rows: nothing to hide
+		auto* list = Live(g_owner) && !Watching() ? Live(g_list) : nullptr;   // watching the rows: nothing to hide
 		if (list && RefreshPending(list)) {
-			const int hidden = HideAll();
-			g_traceFrames = std::max(g_traceFrames, kTraceFrames);
-			logger::info("marks trace: refresh pending (after engine tick) - {} dots hidden, {} rows shown", hidden, Displayed(list).size());
+			HideAll();
 		}
 	}
 
 	void Tick()
 	{
-		auto* inventory = Live(g_inventory);
-		if (!inventory) {
+		auto* owner = Live(g_owner);
+		if (!owner) {
 			return;
 		}
 		auto* list = Live(g_list);
 		if (!list) {
-			list = FindList(inventory);
+			list = FindList(owner);
 			g_list = reflect::Hold(list);
 			if (!list) {
-				Report(kNoList, "inventory list not found - items in a loadout are not marked");
+				Report(kNoList, std::format("item list not found in {} - items in a loadout are not marked", ui::Name(owner->GetClass())));
 				return;
 			}
 		}
 		std::erase_if(g_rows, [](const Row& r) { return !reflect::Get(r.entry); });
-		if (!g_processEvent && RefreshPending(list)) {
-			const int hidden = HideAll();
-			g_traceFrames = std::max(g_traceFrames, kTraceFrames);
-			logger::info("marks trace: refresh pending (frame start) - {} dots hidden", hidden);
+		if (!Watching() && RefreshPending(list)) {
+			HideAll();
 			return;
 		}
-
-		// a short per-frame trace after the loadout set changes (a switch), to find dots that flash
-		if (const auto version = loadouts::MarksVersion(); version != g_traceVersion) {
-			g_traceVersion = version;
-			g_traceFrames = kTraceFrames;
-		}
-		Trace trace;
 
 		std::vector<Row*> shown;
 		std::vector<Key>  keys, unresolved;
@@ -591,12 +626,10 @@ namespace loadoutmarks
 			if (!reflect::Usable(entry)) {
 				continue;
 			}
-			++trace.rows;
 			auto it = std::ranges::find_if(g_rows, [entry](const Row& r) { return r.entry.ptr == entry; });
 			if (it == g_rows.end()) {
 				g_rows.push_back(MakeRow(entry));
 				it = std::prev(g_rows.end());
-				++trace.made;
 				WatchRows(entry);
 			}
 			Row& row = *it;
@@ -607,28 +640,21 @@ namespace loadoutmarks
 			}
 			// rows are pooled and rebound (scrolling, rebuilds): the item and its index are read every frame
 			const auto item = reflect::Hold(ItemOf(entry));
-			const Key  key{ item.ptr, item.index, item.ptr ? IndexOf(item.ptr) : -1 };
-			trace.rebound += key != row.key;
-			row.key = key;
+			row.key = { item.ptr, item.index, item.ptr ? IndexOf(item.ptr) : -1 };
 
 			// the game's own row code may change a child's visibility: put the dot back to what it should be
 			const auto visibility = GetVisibility(mark);
 			const bool shownNow = visibility && *visibility != kCollapsed && *visibility != kHidden;
-			trace.visible += shownNow;
-			trace.wanted += row.marked;
 			if (visibility && shownNow != row.marked) {
-				++trace.overridden;
 				SetVisibility(mark, row.marked ? kHitTestInvisible : kCollapsed);
 			}
 
 			if (row.key.index < 0) {
-				++trace.noIndex;
 				continue;
 			}
 			keys.push_back(row.key);
 			const auto form = FormAt(row.key);
 			if (!form) {
-				++trace.unresolved;
 				unresolved.push_back(row.key);
 				continue;   // the dot keeps its state until the new item is known: no flash after a rebuild
 			}
@@ -636,18 +662,8 @@ namespace loadoutmarks
 			if (want != row.marked) {
 				SetVisibility(mark, want ? kHitTestInvisible : kCollapsed);
 				row.marked = want;
-				++trace.changed;
 			}
 		}
-		if (trace.rebound || trace.overridden || trace.changed || g_bound) {
-			g_traceFrames = std::max(g_traceFrames, kTraceFrames);   // rows rebound (a switch rebuilds the list) or dots moved
-		}
-		if (g_traceFrames > 0) {
-			--g_traceFrames;
-			logger::info("marks trace: {} rows ({} new widgets), {} bound by the hook, {} rebound after it, {} without index, {} unresolved, {} dots meant / {} visible, {} put back, {} changed",
-				trace.rows, trace.made, g_bound, trace.rebound, trace.noIndex, trace.unresolved, trace.wanted, trace.visible, trace.overridden, trace.changed);
-		}
-		g_bound = 0;
 
 		// TES thread: new rows at once; the loadout set every kRefreshMs (manual equips)
 		const ULONGLONG now = GetTickCount64();
@@ -665,9 +681,9 @@ namespace loadoutmarks
 		}
 
 		// right away until placed (a dot is drawn at the row's end until then), then twice a second
-		if (!g_shiftKnown || now >= g_nextMeasure) {
+		if (!ShiftKnown() || now >= g_nextMeasure) {
 			g_nextMeasure = now + kMeasureMs;
-			MeasureShift();
+			MeasureShift(shown);
 		}
 	}
 }
